@@ -5,22 +5,24 @@ export const OVERTIME_MULTIPLIERS = {
   statutory: 3,
 } as const;
 
-export type OvertimeKind = keyof typeof OVERTIME_MULTIPLIERS;
+export type OvertimePayRule =
+  | { kind: keyof typeof OVERTIME_MULTIPLIERS; monthlyBase: number; fixedAllowance?: never }
+  | { kind: "compTime"; fixedAllowance: number; monthlyBase?: never };
 
-export interface OvertimeInput {
+export type OvertimeKind = OvertimePayRule["kind"];
+
+export type OvertimeInput = OvertimePayRule & {
   date: string;
-  kind: OvertimeKind;
-  monthlyBase: number;
   seconds: number;
   compensatedSeconds: number;
-}
+};
 
-export interface OvertimeEntry extends OvertimeInput {
+export type OvertimeEntry = OvertimeInput & {
   id: string;
   /** Two non-null timestamps describe a live recording. */
   startedAt: number | null;
   endsAt: number | null;
-}
+};
 
 export interface OvertimeData {
   /** Null uses the current monthly wage as the suggested base for new records. */
@@ -50,12 +52,22 @@ function localDateKey(timestamp: number): string {
     .join("-");
 }
 
-function validKind(value: unknown): value is OvertimeKind {
-  return value === "weekday" || value === "rest" || value === "statutory";
+function validAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1e9;
 }
 
-function validBase(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1e9;
+function readPayRule(
+  { kind, monthlyBase, fixedAllowance }: Record<string, unknown>,
+  invalid = (message: string) => new Error(message),
+): OvertimePayRule {
+  if (kind === "compTime") {
+    if (!validAmount(fixedAllowance) || Math.round(fixedAllowance * 100) / 100 !== fixedAllowance)
+      throw invalid("请输入有效的固定补贴金额，最多保留两位小数。");
+    return { kind, fixedAllowance };
+  }
+  if (kind !== "weekday" && kind !== "rest" && kind !== "statutory") throw invalid("请选择加班类型。");
+  if (!validAmount(monthlyBase)) throw invalid("请输入有效的加班月工资基数。");
+  return { kind, monthlyBase };
 }
 
 function validSeconds(value: unknown): value is number {
@@ -82,7 +94,7 @@ export function emptyOvertime(): OvertimeData {
 export function parseOvertime(value: unknown): OvertimeData {
   if (value === undefined) return emptyOvertime();
   const invalid = () => new Error("加班数据格式不正确。");
-  if (!object(value) || (value.monthlyBase !== null && !validBase(value.monthlyBase)) ||
+  if (!object(value) || (value.monthlyBase !== null && !validAmount(value.monthlyBase)) ||
     !Array.isArray(value.entries) || value.entries.length > MAX_ENTRIES) throw invalid();
 
   const ids = new Set<string>();
@@ -90,10 +102,11 @@ export function parseOvertime(value: unknown): OvertimeData {
   let foundLive = false;
   const entries = Array.from(value.entries, (input): OvertimeEntry => {
     if (!object(input)) throw invalid();
-    const { id, date, kind, monthlyBase, seconds, compensatedSeconds, startedAt, endsAt } = input;
+    const { id, date, seconds, compensatedSeconds, startedAt, endsAt } = input;
+    const rule = readPayRule(input, invalid);
     if (typeof id !== "string" || !/^[a-z0-9_-]{1,80}$/i.test(id) || ids.has(id) || !validDate(date) ||
-      !validKind(kind) || !validBase(monthlyBase) || !validSeconds(seconds) || !validSeconds(compensatedSeconds) ||
-      compensatedSeconds > seconds || (kind !== "rest" && compensatedSeconds !== 0)) throw invalid();
+      !validSeconds(seconds) || !validSeconds(compensatedSeconds) ||
+      compensatedSeconds > seconds || (rule.kind !== "rest" && compensatedSeconds !== 0)) throw invalid();
 
     if (startedAt === null && endsAt === null) {
       if (seconds === 0) throw invalid();
@@ -103,7 +116,7 @@ export function parseOvertime(value: unknown): OvertimeData {
       foundLive = true;
     }
 
-    const entry = { id, date, kind, monthlyBase, seconds, compensatedSeconds, startedAt, endsAt };
+    const entry = { id, date, ...rule, seconds, compensatedSeconds, startedAt, endsAt };
     const total = (secondsByDate.get(date) ?? 0) + reservedSeconds(entry);
     if (total > DAY_SECONDS) throw invalid();
     ids.add(id);
@@ -119,7 +132,10 @@ export function overtimeSeconds(entry: OvertimeEntry, now: number): number {
 }
 
 export function overtimePay(entry: OvertimeEntry, now: number): number {
-  const paidSeconds = overtimeSeconds(entry, now) - entry.compensatedSeconds;
+  const seconds = overtimeSeconds(entry, now);
+  // A sub-second timer is discarded on close, so it earns no allowance.
+  if (entry.kind === "compTime") return seconds > 0 ? entry.fixedAllowance : 0;
+  const paidSeconds = seconds - entry.compensatedSeconds;
   const hourlyRate = entry.monthlyBase / (MONTHLY_PAID_DAYS * STANDARD_DAY_HOURS);
   return (paidSeconds / 3600) * hourlyRate * OVERTIME_MULTIPLIERS[entry.kind];
 }
@@ -144,7 +160,7 @@ export function reconcileOvertime(data: OvertimeData, now: number): OvertimeData
 }
 
 export function setOvertimeBase(data: OvertimeData, base: number | null): OvertimeData {
-  if (base !== null && !validBase(base)) throw new Error("请输入有效的加班月工资基数。");
+  if (base !== null && !validAmount(base)) throw new Error("请输入有效的加班月工资基数。");
   return data.monthlyBase === base ? data : { ...data, monthlyBase: base };
 }
 
@@ -158,18 +174,13 @@ function checkEntryLimit(data: OvertimeData) {
   if (data.entries.length >= MAX_ENTRIES) throw new Error("加班记录已达上限，请先删除不需要的条目。");
 }
 
-function checkCalculationInput({ kind, monthlyBase }: Pick<OvertimeInput, "kind" | "monthlyBase">) {
-  if (!validKind(kind)) throw new Error("请选择加班类型。");
-  if (!validBase(monthlyBase)) throw new Error("请输入有效的加班月工资基数。");
-}
-
-export function startOvertime(data: OvertimeData, input: Pick<OvertimeInput, "kind" | "monthlyBase">, now: number): OvertimeData {
+export function startOvertime(data: OvertimeData, input: OvertimePayRule, now: number): OvertimeData {
   if (!validTimestamp(now)) throw new Error("当前时间无效。");
   const date = localDateKey(now);
   if (!validDate(date)) throw new Error("当前日期不在支持范围内。");
   const current = reconcileOvertime(data, now);
   if (getActiveOvertime(current)) throw new Error("请先结束正在计时的加班。");
-  checkCalculationInput(input);
+  const rule = readPayRule(input);
   checkEntryLimit(current);
 
   const nextMidnight = new Date(now);
@@ -177,19 +188,19 @@ export function startOvertime(data: OvertimeData, input: Pick<OvertimeInput, "ki
   const endsAt = Math.min(nextMidnight.getTime(), now + remainingSeconds(current, date) * 1000);
   if (endsAt - now < 1000) throw new Error("今天没有可继续记录的加班时间。");
   const entry: OvertimeEntry = {
-    id: globalThis.crypto.randomUUID(), date, kind: input.kind, monthlyBase: input.monthlyBase,
+    id: globalThis.crypto.randomUUID(), date, ...rule,
     seconds: 0, compensatedSeconds: 0, startedAt: now, endsAt,
   };
   return { ...current, entries: [entry, ...current.entries] };
 }
 
 export function saveOvertime(data: OvertimeData, input: OvertimeInput, now: number, id?: string): OvertimeData {
-  const { date, kind, monthlyBase, seconds, compensatedSeconds } = input;
+  const { date, seconds, compensatedSeconds } = input;
   if (!validTimestamp(now)) throw new Error("当前时间无效。");
   if (!validDate(date) || date > localDateKey(now)) throw new Error("请选择今天或更早的日期。");
-  checkCalculationInput(input);
+  const rule = readPayRule(input);
   if (!validSeconds(seconds) || seconds === 0) throw new Error("加班时长须大于零，且一天最多记录 24 小时。");
-  if (!validSeconds(compensatedSeconds) || compensatedSeconds > seconds || (kind !== "rest" && compensatedSeconds !== 0))
+  if (!validSeconds(compensatedSeconds) || compensatedSeconds > seconds || (rule.kind !== "rest" && compensatedSeconds !== 0))
     throw new Error("仅休息日可填补休时长，且补休时长不能超过加班时长。");
 
   const current = reconcileOvertime(data, now);
@@ -201,7 +212,7 @@ export function saveOvertime(data: OvertimeData, input: OvertimeInput, now: numb
   }
   if (seconds > remainingSeconds(current, date, id)) throw new Error("该日的加班时长合计不能超过 24 小时。");
   const entry: OvertimeEntry = {
-    id: id ?? globalThis.crypto.randomUUID(), date, kind, monthlyBase, seconds, compensatedSeconds,
+    id: id ?? globalThis.crypto.randomUUID(), date, ...rule, seconds, compensatedSeconds,
     startedAt: null, endsAt: null,
   };
   const entries = id === undefined ? [entry, ...current.entries] : current.entries.map(row => row.id === id ? entry : row);

@@ -69,6 +69,18 @@ test("overtime backups preserve the selected base and stop imported timers at th
   assert.equal(summarizeBackup(parseDataBackup(JSON.stringify(data()))).overtimeCount, undefined);
 });
 
+test("a comp time backup captures one fixed allowance and only the elapsed time", () => {
+  const overtime = startOvertime(emptyOvertime(), { kind: "compTime", fixedAllowance: 48.25 }, at("18:00"));
+  const snapshot = createDataBackup({ data: { ...emptyData(), overtime }, appVersion: "1.6.4" }, at("19:30"));
+  const parsed = parseDataBackup(JSON.stringify(snapshot), at("22:00"));
+  const restored = prepareBackupForImport(parsed, at("23:00"));
+  assert.deepEqual(restored.data.overtime?.entries, [
+    { ...overtime.entries[0], seconds: 5400, startedAt: null, endsAt: null },
+  ]);
+  const invalid = { ...overtime, entries: [{ ...overtime.entries[0], fixedAllowance: -1 }] };
+  rejects({ ...snapshot, data: { ...snapshot.data, overtime: invalid } });
+});
+
 test("completed wage targets and record snapshots survive salary edits and later imports", () => {
   const completed = finishWork(data(), at("10:30"));
   const earned = getRecordSummary(completed, day, at("10:30"));

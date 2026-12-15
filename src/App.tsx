@@ -722,7 +722,7 @@ function App() {
         {view === "hongguo" && <HongguoPanel onBack={() => setView("home")} />}
         {view === "overtime" && (
           <>
-            <PanelTitle title="加班" subtitle="记录时长与税前加班费" onBack={() => setView("home")} />
+            <PanelTitle title="加班" subtitle="记录时长、加班费与补贴" onBack={() => setView("home")} />
             <OvertimePanel
               overtime={overtime}
               defaultBase={data.settings.monthlySalary}

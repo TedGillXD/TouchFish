@@ -20,8 +20,11 @@ const noon = new Date(2026, 10, 18, 12).getTime();
 const input: OvertimeInput = {
   date: "2026-11-18", kind: "weekday", monthlyBase: 17400, seconds: 3600, compensatedSeconds: 0,
 };
+const compTime: OvertimeInput = {
+  date: input.date, kind: "compTime", fixedAllowance: 35.75, seconds: 7200, compensatedSeconds: 0,
+};
 
-test("overtime uses the 21.75-day and eight-hour wage conversion for each type", () => {
+test("rate-based overtime uses the 21.75-day and eight-hour wage conversion", () => {
   let data = saveOvertime(emptyOvertime(), input, noon);
   data = saveOvertime(data, { ...input, kind: "rest", compensatedSeconds: 900 }, noon);
   data = saveOvertime(data, { ...input, kind: "statutory" }, noon);
@@ -31,6 +34,49 @@ test("overtime uses the 21.75-day and eight-hour wage conversion for each type",
   assert.deepEqual(getOvertimeTotals(undefined, "2026-11-01", input.date, noon), { seconds: 0, earnings: 0 });
   assert.throws(() => saveOvertime(data, { ...input, kind: "statutory", compensatedSeconds: 1 }, noon), /仅休息日/);
   assert.throws(() => saveOvertime(data, { ...input, kind: "rest", compensatedSeconds: 3601 }, noon), /超过加班时长/);
+});
+
+test("each comp time entry pays its own fixed allowance while keeping actual hours", () => {
+  const regular = saveOvertime(emptyOvertime(), input, noon);
+  const first = saveOvertime(regular, compTime, noon);
+  const mixed = saveOvertime(setOvertimeBase(first, 34800), { ...compTime, seconds: 1, fixedAllowance: 10 }, noon);
+  assert.deepEqual(getOvertimeTotals(mixed, input.date, input.date, noon), { seconds: 10801, earnings: 195.75 });
+  assert.deepEqual(parseOvertime(JSON.parse(JSON.stringify(mixed))), mixed);
+  const id = first.entries[0].id;
+  const longer = saveOvertime(mixed, { ...compTime, seconds: 14400 }, noon, id);
+  assert.equal(overtimePay(longer.entries[1], noon), 35.75);
+  const changed = saveOvertime(longer, input, noon, id);
+  assert.equal(changed.entries[1].fixedAllowance, undefined);
+  assert.equal(overtimePay(changed.entries[1], noon), 150);
+  const unpaid = saveOvertime(changed, { ...compTime, fixedAllowance: 0 }, noon, id);
+  assert.equal(unpaid.entries[1].monthlyBase, undefined);
+  assert.equal(overtimePay(unpaid.entries[1], noon), 0);
+});
+
+test("comp time starts earning after one recorded second and never accrues hourly pay", () => {
+  const live = startOvertime(emptyOvertime(), compTime, noon);
+  const entry = getActiveOvertime(live)!;
+  assert.equal(overtimePay(entry, noon + 999), 0);
+  assert.deepEqual(closeOvertime(live, noon + 999).entries, []);
+  assert.equal(overtimePay(entry, noon + 1000), 35.75);
+  const restored = parseOvertime(JSON.parse(JSON.stringify(live)));
+  const closed = closeOvertime(restored, noon + 7200000);
+  assert.deepEqual(getOvertimeTotals(closed, input.date, input.date, noon), { seconds: 7200, earnings: 35.75 });
+  const ended = reconcileOvertime(restored, entry.endsAt);
+  assert.equal(overtimePay(ended.entries[0], entry.endsAt), 35.75);
+});
+
+test("comp time requires a valid allowance and does not accept rest-day deductions", () => {
+  const data = saveOvertime(emptyOvertime(), compTime, noon);
+  for (const fixedAllowance of [-1, 1e9 + 1, 1.001, Infinity, NaN]) {
+    assert.throws(() => startOvertime(data, { kind: "compTime", fixedAllowance }, noon), /固定补贴金额/);
+    assert.throws(() => saveOvertime(data, { ...compTime, fixedAllowance }, noon), /固定补贴金额/);
+  }
+  for (const fixedAllowance of [undefined, null, "20", -1, 0.001, Infinity]) {
+    const entry = { ...data.entries[0], fixedAllowance };
+    assert.throws(() => parseOvertime({ ...data, entries: [entry] }), /加班数据格式/);
+  }
+  assert.throws(() => saveOvertime(data, { ...compTime, compensatedSeconds: 1 }, noon), /仅休息日/);
 });
 
 test("past records keep their wage base and can record compensatory rest later", () => {
